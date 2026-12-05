@@ -526,6 +526,559 @@ def nextbus_route_helper(route):
   return route_title, r
 
 
+# --- Transfers ---------------------------------------------------------
+#
+# You're on a vehicle, and there are several places you could get off
+# and switch to something else.  For each downstream stop, show when
+# you'll get there and how long after that the connections you're
+# considering leave, so you can decide where to get off.  We don't try
+# to make the decision: we don't know how long the walk takes you or
+# whether you're willing to run.
+#
+# The static half -- which stops are near which, and what serves them
+# -- comes from transfer_data.json, built from GTFS by
+# build_transfer_data.py.  The live half is three API calls: the
+# vehicle, its trip's predictions, and predictions for the candidate
+# connections.
+
+TRANSFER_DATA_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "transfer_data.json")
+_transfer_data = None
+
+# Show connections leaving a little before you arrive: predictions are
+# noisy, and "leaves 1 minute before you get there" is worth seeing.
+TRANSFER_SHOW_BEFORE_SECONDS = 2 * 60
+TRANSFER_MAX_DEPARTURES = 4
+# On the choice page, grey out connections whose next departure after
+# you arrive is further off than this: you'd rarely pick them.
+TRANSFER_WORTH_CONSIDERING_SECONDS = 30 * 60
+
+
+def transfer_data():
+  global _transfer_data
+  if _transfer_data is None:
+    with open(TRANSFER_DATA_PATH) as f:
+      _transfer_data = json.load(f)
+  return _transfer_data
+
+
+# For labels outside the context of a particular trip.
+NO_TRIP = {"id": None, "route": None, "direction": None, "headsign": None}
+
+
+def transfer_route_info(route_id):
+  # [title, sort order, [dest0, dest1], [[branches0], [branches1]]]
+  return transfer_data()["routes"].get(
+      route_id, [route_id, 0, ["", ""], [[], []]])
+
+
+def other_branches(route_id, direction_id, trip):
+  # For the route you're already on, the branches you could switch to;
+  # empty if it doesn't branch here (or if this isn't your route).
+  if route_id != trip["route"] or direction_id != trip["direction"]:
+    return []
+  branches = transfer_route_info(route_id)[3][direction_id]
+  if len(branches) < 2:
+    return []
+  return [b for b in branches if b != trip["headsign"]]
+
+
+def transfer_option_label(route_id, direction_id, trip):
+  title, _, destinations, _ = transfer_route_info(route_id)
+  branches = other_branches(route_id, direction_id, trip)
+  if branches:
+    return "%s &rarr; %s <small>(other branch)</small>" % (
+        escape(title), escape("/".join(branches)))
+  destination = destinations[direction_id] if direction_id < 2 else ""
+  if destination:
+    return "%s &rarr; %s" % (escape(title), escape(destination))
+  return escape(title)
+
+
+def transfer_option_sort_key(option, trip):
+  # Other branches of your own route first: if you're on an Ashmont
+  # train, the Braintree train is the connection you're most likely
+  # weighing.
+  route_id, direction_id = option
+  return (route_id != trip["route"], transfer_route_info(route_id)[1],
+          direction_id)
+
+
+def parse_transfer_choices(query_string):
+  # Chosen connections, as [(route, direction, our stop or None), ...]
+  # without duplicates.  Each is "route:direction:stop" -- the
+  # connection taken from that stop on your trip -- or just
+  # "route:direction" for that connection from wherever you can reach
+  # it.
+  choices = []
+  for value in urllib.parse.parse_qs(query_string).get("t", []):
+    parts = value.split(":")
+    if len(parts) == 2:
+      parts.append(None)
+    if len(parts) != 3 or not parts[0] or parts[1] not in ("0", "1"):
+      continue
+    choice = (parts[0], int(parts[1]), parts[2] or None)
+    if choice not in choices:
+      choices.append(choice)
+  return choices
+
+
+def format_transfer_choice(choice):
+  route_id, direction_id, stop = choice
+  if stop is None:
+    return "%s:%d" % (route_id, direction_id)
+  return "%s:%d:%s" % (route_id, direction_id, stop)
+
+
+def narrow_transfer_options(options, choices):
+  # The parts of options the rider chose: (route, direction) -> the
+  # entries of options[...] from the chosen stops.
+  narrowed = {}
+  for route_id, direction_id, stop in choices:
+    option = (route_id, direction_id)
+    for entry in options.get(option, []):
+      if (stop is None or entry[0] == stop) and entry not in narrowed.get(
+          option, []):
+        narrowed.setdefault(option, []).append(entry)
+  # Keep each option's entries in trip order.
+  for option, entries in narrowed.items():
+    entries.sort(key=options[option].index)
+  return narrowed
+
+
+def format_clock(when):
+  local = when.astimezone(EASTERN)
+  return "%d:%02d" % ((local.hour - 1) % 12 + 1, local.minute)
+
+
+def format_departure(arrive, seconds, headsign):
+  # "10:40 (10 min wait)": the clock time is what you'd check against,
+  # the wait is what you're deciding on.
+  when = arrive + datetime.timedelta(seconds=seconds)
+  minutes = round(seconds / 60.0)
+  if seconds < 0:
+    wait = "%d min before you arrive" % max(1, -minutes)
+  elif minutes == 0:
+    wait = "as you arrive"
+  else:
+    wait = "%d min wait" % minutes
+  label = "<b>%s</b>%s <small>(%s)</small>" % (
+      format_clock(when), " %s" % escape(headsign) if headsign else "", wait)
+  if seconds < 0:
+    return "<span class=missed>%s</span>" % label
+  return label
+
+
+def onboard_trip(vehicle_id):
+  # (vehicle attrs, trip, [(stop id, arrival datetime), ...] in trip
+  # order) for the stops the vehicle hasn't reached yet.  trip is
+  # {"id", "route", "direction", "headsign"}.
+  vehicle_doc = mbta_get("/vehicles/%s" % vehicle_id, {"include": "trip"})
+  vehicle = vehicle_doc["data"]
+  rel = vehicle["relationships"]
+  route_data = rel.get("route", {}).get("data")
+  trip_data = rel.get("trip", {}).get("data")
+  if not route_data or not trip_data:
+    return vehicle["attributes"], None, []
+  trip_resource = jsonapi_include_index(vehicle_doc).get(
+      ("trip", trip_data["id"]), {})
+  trip = {
+      "id": trip_data["id"],
+      "route": route_data["id"],
+      "direction": vehicle["attributes"].get("direction_id"),
+      "headsign": trip_resource.get("attributes", {}).get("headsign"),
+  }
+
+  doc = mbta_get("/predictions", {"filter[trip]": trip_data["id"]})
+  stops = []  # (stop sequence, stop id, when)
+  for prediction in doc["data"]:
+    attrs = prediction["attributes"]
+    # The vehicle's own predictions; arrival is when you could step
+    # off, but the first stop of a trip only has a departure.
+    time_str = attrs.get("arrival_time") or attrs.get("departure_time")
+    stop_data = prediction["relationships"].get("stop", {}).get("data")
+    if not time_str or not stop_data:
+      continue
+    if attrs.get("schedule_relationship") == "SKIPPED":
+      continue
+    stops.append((attrs.get("stop_sequence") or 0, stop_data["id"],
+                  datetime.datetime.fromisoformat(time_str)))
+  stops.sort(key=lambda s: s[0])
+  return (vehicle["attributes"], trip,
+          [(stop_id, when) for _, stop_id, when in stops])
+
+
+def transfer_candidates(trip, downstream):
+  # (route, direction) -> [(our stop, their stop, meters), ...] in trip
+  # order, for every connection reachable from a downstream stop.  When
+  # a connection has several stops near one of ours (both ends of a
+  # station, a stop on each corner) keep only the closest: the rest are
+  # mostly the same vehicle a minute earlier or later, and clutter.
+  #
+  # Your own route is a connection only where it branches, and only
+  # within the same station: at JFK/UMass the Ashmont and Braintree
+  # trains use different platforms, so we keep every platform there
+  # and merge them when showing results.  And only at the last station
+  # the branches share: before that, the other branch's train is just
+  # the one behind you, the same number of minutes back at every stop.
+  data = transfer_data()
+  options = defaultdict(list)
+  own = []  # (our stop, their stop, meters) for other branches
+  for our_stop, _ in downstream:
+    # Connections whose trips end right here: "90 to Davis" isn't
+    # something you can transfer to at Davis.
+    seen = set(tuple(k) for k in data["stops"].get(
+        our_stop, ["", [], [], []])[3])
+    # "nearby" is sorted by distance, so the first match is closest.
+    for their_stop, meters in [[our_stop, 0]] + data["nearby"].get(
+        our_stop, []):
+      for other_route, other_direction in data["stops"].get(
+          their_stop, ["", []])[1]:
+        key = (other_route, other_direction)
+        if other_route == trip["route"]:
+          wanted = set(other_branches(other_route, other_direction, trip))
+          if meters or not wanted:
+            continue
+          for r, d, headsigns in data["stops"][their_stop][2]:
+            if (r, d) == key and wanted & set(headsigns):
+              own.append((key, our_stop, their_stop, meters))
+          continue
+        if key in seen:
+          continue
+        seen.add(key)
+        options[key].append((our_stop, their_stop, meters))
+  # Don't suggest walking to a station your vehicle stops at anyway,
+  # before or after: getting off at Park Street to walk 118m to the
+  # Orange Line at Downtown Crossing when the next stop is Downtown
+  # Crossing, or staying on to Downtown Crossing to walk back to the
+  # Green Line at Park Street.  But a walk to somewhere your vehicle
+  # doesn't go stays, even when the connection is closer from another
+  # stop: riding the Red Line to Porter to catch the 77 there can beat
+  # boarding it at Harvard.
+  stations = set(transfer_stop_name(stop) for stop, _ in downstream)
+  for key, entries in options.items():
+    options[key] = [
+        entry for entry in entries
+        if not (entry[2] and transfer_stop_name(entry[1]) in stations)]
+  if own:
+    last_stop = own[-1][1]
+    for key, our_stop, their_stop, meters in own:
+      if our_stop == last_stop:
+        options[key].append((our_stop, their_stop, meters))
+  return options
+
+
+def transfer_where(our_stop, their_stop, meters):
+  # " at Downtown Crossing, 390ft", or "" if you board where you get
+  # off.  Rounded to 10ft: it's a straight line, not a walking route,
+  # so more precision would be false.
+  their_name = transfer_stop_name(their_stop)
+  if meters == 0 and their_name == transfer_stop_name(our_stop):
+    return ""
+  if meters == 0:
+    return " at %s" % escape(their_name)
+  feet = max(10, int(round(meters * 3.28084 / 10.0)) * 10)
+  return " at %s, %dft" % (escape(their_name), feet)
+
+
+def transfer_stop_name(stop_id):
+  return transfer_data()["stops"].get(stop_id, [stop_id])[0]
+
+
+def nextbus_onboard_list(agency, route, query_string):
+  # Pick the vehicle you're on.  You can usually tell which it is from
+  # the stop you're at or coming up on.  Any chosen connections ride
+  # along in the query string, so a bookmark of this page with them
+  # goes straight from picking a vehicle to the comparison.
+  suffix = ""
+  choices = parse_transfer_choices(query_string)
+  if choices:
+    suffix = "?" + urllib.parse.urlencode(
+        [("t", format_transfer_choice(choice)) for choice in choices])
+  try:
+    doc = mbta_get("/vehicles", {
+        "filter[route]": route,
+        "include": "stop,trip",
+    })
+  except Exception:
+    return render_page(
+        title=ERROR_TITLE,
+        escaped_content=["Couldn't reach the MBTA.  Try refreshing?"],
+        include_refresh=True)
+  idx = jsonapi_include_index(doc)
+  by_direction = defaultdict(list)
+  for vehicle in doc["data"]:
+    attrs = vehicle["attributes"]
+    rel = vehicle["relationships"]
+    stop_name = headsign = ""
+    stop_data = rel.get("stop", {}).get("data")
+    if stop_data:
+      stop = idx.get(("stop", stop_data["id"]))
+      if stop:
+        stop_name = stop["attributes"].get("name") or ""
+    trip_data = rel.get("trip", {}).get("data")
+    if trip_data:
+      trip = idx.get(("trip", trip_data["id"]))
+      if trip:
+        headsign = trip["attributes"].get("headsign") or ""
+    status = {"STOPPED_AT": "at",
+              "INCOMING_AT": "arriving at",
+              "IN_TRANSIT_TO": "next stop"}.get(
+                  attrs.get("current_status"), "near")
+    where = "%s %s" % (status, stop_name) if stop_name else ""
+    by_direction[attrs.get("direction_id")].append((
+        attrs.get("current_stop_sequence") or 0,
+        "<a class=row href='%s/%s'>%s%s <small>(vehicle %s)</small></a>" % (
+            escape(vehicle["id"]), escape(suffix),
+            escape(where[0].upper() + where[1:]) if where else "Location unknown",
+            " &mdash; to %s" % escape(headsign) if headsign else "",
+            escape(attrs.get("label") or vehicle["id"]))))
+
+  escaped_content = ["<div>Which vehicle are you on?</div>"]
+  for direction_id in sorted(by_direction, key=lambda d: (d is None, d)):
+    if direction_id is not None:
+      escaped_content.append(
+          "<h2>%s</h2>" % transfer_option_label(
+              route, direction_id, NO_TRIP))
+    for _, html in sorted(by_direction[direction_id], key=lambda v: v[0]):
+      escaped_content.append(html)
+  if not by_direction:
+    escaped_content.append("<div>No vehicles are reporting on this route "
+                           "right now.</div>")
+
+  title = transfer_data()["routes"].get(route, [route])[0]
+  return render_page(
+      title="On the %s" % title,
+      escaped_content=escaped_content,
+      include_refresh=True)
+
+
+def nextbus_onboard(agency, route, vehicle_id, query_string):
+  try:
+    vehicle_attrs, trip, downstream = onboard_trip(vehicle_id)
+  except Exception:
+    return render_page(
+        title=ERROR_TITLE,
+        escaped_content=["Couldn't look up vehicle %s.  Try refreshing?" %
+                         escape(vehicle_id)],
+        include_refresh=True)
+
+  label = vehicle_attrs.get("label") or vehicle_id
+  title = "Transfers from vehicle %s" % label
+  if not downstream:
+    return render_page(
+        title=title,
+        escaped_content=["<div>No predictions for this vehicle's "
+                         "remaining stops, so there's nothing to compare "
+                         "against.  It may be between trips.</div>"],
+        include_refresh=True)
+
+  options = transfer_candidates(trip, downstream)
+  chosen = narrow_transfer_options(
+      options, parse_transfer_choices(query_string))
+
+  if not chosen or "change" in urllib.parse.parse_qs(query_string):
+    return render_page(
+        title=title,
+        escaped_content=transfer_choice_form(
+            options, chosen, trip, downstream),
+        include_refresh=False)
+
+  return render_page(
+      title=title,
+      escaped_content=transfer_results(
+          downstream, chosen, list(chosen), trip, query_string),
+      include_refresh=True)
+
+
+def transfer_choice_form(options, chosen, trip, downstream):
+  # Everything you can connect to from the rest of this trip, grouped
+  # by where you'd get off; each checkbox is a connection from that
+  # particular stop.  The choice lives in the URL; the results page
+  # links to a version of the vehicle list that carries it, which is
+  # the thing to bookmark.
+  now = datetime.datetime.now(datetime.timezone.utc)
+  # Grey out connections that won't help right now: nothing predicted,
+  # or the next one leaves long after you'd get there.  Still
+  # selectable, since predictions come and go.  If the API is down, just
+  # don't grey anything.
+  try:
+    departures = transfer_departures(options, list(options), trip)
+  except Exception:
+    departures = None
+  by_stop = defaultdict(list)  # our stop -> [option, ...]
+  for option in options:
+    for our_stop, _, _ in options[option]:
+      if option not in by_stop[our_stop]:
+        by_stop[our_stop].append(option)
+
+  escaped_content = [
+      "<div>Which connections are you considering?</div>",
+      "<form method=get>",
+  ]
+  for our_stop, arrive in downstream:
+    if not by_stop[our_stop]:
+      continue
+    seconds = max(0, int((arrive - now).total_seconds()))
+    escaped_content.append(
+        "<h2>%s <small style='font-weight: normal'>&mdash; in %d min"
+        "</small></h2>" % (escape(transfer_stop_name(our_stop)),
+                           round(seconds / 60.0)))
+    for option in sorted(by_stop[our_stop],
+                         key=lambda o: transfer_option_sort_key(o, trip)):
+      route_id, direction_id = option
+      where = ""
+      for stop, their_stop, meters in options[option]:
+        if stop == our_stop:
+          where = transfer_where(our_stop, their_stop, meters)
+          break
+      note = ""
+      if departures is not None:
+        _, relative = connection_times(
+            option, our_stop, arrive, options, departures, trip)
+        catchable = [r for r, _ in relative if r >= 0]
+        if not catchable:
+          note = "no predictions"
+        elif catchable[0] > TRANSFER_WORTH_CONSIDERING_SECONDS:
+          note = "next in %d min" % round(catchable[0] / 60.0)
+      escaped_content.append(
+          "<label class='row%s'><input type=checkbox name=t value='%s'%s>"
+          " %s%s%s</label>" % (
+              " missed" if note else "",
+              escape(format_transfer_choice(
+                  (route_id, direction_id, our_stop))).replace("'", "&#39;"),
+              " checked" if our_stop in [
+                  e[0] for e in chosen.get(option, [])] else "",
+              transfer_option_label(route_id, direction_id, trip),
+              " <small>%s</small>" % where.strip() if where else "",
+              " <small>(%s)</small>" % note if note else ""))
+  escaped_content.append(
+      "<input type=submit value='Compare' style='font-size: 120%'>")
+  escaped_content.append("</form>")
+  return escaped_content
+
+
+def transfer_departures(options, wanted, trip):
+  # (route, direction, stop) -> [(departure datetime, trip id,
+  # headsign), ...] for the wanted options, in one API call.  Raises if
+  # the API can't be reached.
+  their_stops = sorted(set(
+      their_stop for option in wanted
+      for _, their_stop, _ in options[option]))
+  doc = mbta_get("/predictions", {
+      "filter[stop]": ",".join(their_stops),
+      "filter[route]": ",".join(sorted(set(r for r, _ in wanted))),
+      "include": "trip",
+  })
+  idx = jsonapi_include_index(doc)
+
+  # (route, direction, stop) -> [(departure datetime, trip id,
+  #                               headsign), ...]
+  departures = defaultdict(list)
+  for prediction in doc["data"]:
+    attrs = prediction["attributes"]
+    rel = prediction["relationships"]
+    # No departure time means the trip ends here: you can't board it.
+    if not attrs.get("departure_time"):
+      continue
+    if attrs.get("schedule_relationship") in ("SKIPPED", "CANCELLED"):
+      continue
+    route_data = rel.get("route", {}).get("data")
+    stop_data = rel.get("stop", {}).get("data")
+    trip_data = rel.get("trip", {}).get("data")
+    if not route_data or not stop_data or not trip_data:
+      continue
+    if trip_data["id"] == trip["id"]:
+      continue  # the vehicle you're already on
+    headsign = idx.get(("trip", trip_data["id"]), {}).get(
+        "attributes", {}).get("headsign")
+    departures[route_data["id"], attrs.get("direction_id"),
+               stop_data["id"]].append((
+                   datetime.datetime.fromisoformat(attrs["departure_time"]),
+                   trip_data["id"], headsign))
+  return departures
+
+
+def connection_times(option, our_stop, arrive, options, departures, trip):
+  # (entries, [(seconds after you arrive, headsign), ...] soonest first)
+  # for taking this connection from our_stop, where entries is
+  # [(their stop, meters), ...], closest first.
+  route_id, direction_id = option
+  entries = [(their_stop, meters)
+             for stop, their_stop, meters in options[option]
+             if stop == our_stop]
+  branches = other_branches(route_id, direction_id, trip)
+  # Usually one entry; several only for your own route's platforms
+  # within a station, which we merge.
+  found = {}  # trip id -> (seconds after you arrive, headsign)
+  for their_stop, _ in entries:
+    for when, trip_id, headsign in departures[
+        route_id, direction_id, their_stop]:
+      # On your own route only other branches are connections; the
+      # train behind you to the same place isn't.
+      if branches and headsign == trip["headsign"]:
+        continue
+      found[trip_id] = ((when - arrive).total_seconds(), headsign)
+  return entries, sorted(found.values())
+
+
+def transfer_results(downstream, options, selected, trip, query_string):
+  now = datetime.datetime.now(datetime.timezone.utc)
+  try:
+    departures = transfer_departures(options, selected, trip)
+  except Exception:
+    return ["Couldn't reach predictions server.  Try refreshing?"]
+
+  escaped_content = [
+      "<div class=estimate>When each connection leaves, and how long "
+      "you'd wait for it.  Walking distances are straight-line.  "
+      "<a href='./?%s&amp;change=1'>Change connections</a>.  "
+      "<a href='../?%s'>Bookmark this</a> to compare the same connections "
+      "next time.</div>" % (escape(query_string).replace("'", "&#39;"),
+                            escape(query_string).replace("'", "&#39;"))]
+
+  for our_stop, arrive in downstream:
+    lines = []
+    for option in sorted(selected,
+                         key=lambda o: transfer_option_sort_key(o, trip)):
+      route_id, direction_id = option
+      entries, relative = connection_times(
+          option, our_stop, arrive, options, departures, trip)
+      if not entries:
+        continue
+      relative = [v for v in relative
+                  if v[0] >= -TRANSFER_SHOW_BEFORE_SECONDS]
+      relative = relative[:TRANSFER_MAX_DEPARTURES]
+      # If more than one destination is mixed in, say which is which.
+      show_headsigns = len(set(h for _, h in relative)) > 1
+      if relative:
+        times = ", ".join(
+            format_departure(arrive, r, h if show_headsigns else None)
+            for r, h in relative)
+      else:
+        times = "<span class=missed>no predictions</span>"
+
+      their_stop, meters = entries[0]
+      where = transfer_where(our_stop, their_stop, meters)
+      lines.append("<div class=prediction>%s%s: %s</div>" % (
+          transfer_option_label(route_id, direction_id, trip), where, times))
+    if not lines:
+      continue
+    seconds = max(0, int((arrive - now).total_seconds()))
+    escaped_content.append(
+        "<h2>%s <small style='font-weight: normal'>&mdash; you arrive "
+        "%s, in %d min</small></h2>" % (
+            escape(transfer_stop_name(our_stop)), format_clock(arrive),
+            round(seconds / 60.0)))
+    escaped_content.extend(lines)
+
+  if len(escaped_content) == 1:
+    escaped_content.append(
+        "<div>None of those connections are reachable from the rest of "
+        "this trip.</div>")
+  return escaped_content
+
+
 def html_redirect(dest):
   return "<meta http-equiv='refresh' content='0;URL=%s'>" % dest
 
@@ -865,6 +1418,10 @@ def nextbus_route(agency, route):
 
   route_title, stop_info = nextbus_route_helper(route)
 
+  escaped_content.append(
+      '<a class=row href="onboard/">Riding the %s? '
+      'Compare transfers &rarr;</a>' % route_title)
+
   for (direction_id, direction_title), stops in stop_info:
     escaped_content.append("<h2>%s</h2>" % direction_title)
     for stop_id, stop_name, lat, lon, _ in stops:
@@ -993,6 +1550,7 @@ def render_page(title,
         "  width: 100%;",
         "  margin-bottom: 3px;",
         "}",
+        ".missed { color: #999 }",
         ".estimate {",
         "  width: 100%;",
         "  margin-bottom: 3px;",
@@ -1025,9 +1583,19 @@ def nextbus_index():
   return html_redirect("mbta/")
 
 
-def nextbus(path):
+def nextbus(path, query_string=""):
   if path == "/":
     return nextbus_index()
+
+  # Checked before the stop patterns, which would otherwise treat
+  # "onboard" as a stop id.
+  r = re.match(r"^/([^/]+)/([^/]+)/onboard/([^/]+)/$", path)
+  if r:
+    return nextbus_onboard(*r.groups(), query_string)
+
+  r = re.match(r"^/([^/]+)/([^/]+)/onboard/$", path)
+  if r:
+    return nextbus_onboard_list(*r.groups(), query_string)
 
   r = re.match(r"^/([^/]+)/([^/]+)/([^/]+)/vehicle/([^/]+)/$", path)
   if r:
@@ -1063,7 +1631,8 @@ def application(environ, start_response):
     path = environ["PATH_INFO"]
     if path.startswith("/nextbus"):
       try:
-        output = nextbus(path[len("/nextbus"):])
+        output = nextbus(path[len("/nextbus"):],
+                         environ.get("QUERY_STRING", ""))
         start_response('200 OK', [('content-type', 'text/html')])
       except Exception as e:
         output = die500(e)

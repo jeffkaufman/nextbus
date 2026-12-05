@@ -51,6 +51,13 @@ Installation:
 
 5. Done!
 
+5b. The transfers page (`/nextbus/mbta/<route>/onboard/`) needs
+   `transfer_data.json` next to `nextbus.py`.  It's built from the
+   MBTA's GTFS feed; regenerate it after schedule changes:
+
+        curl -LO https://cdn.mbta.com/MBTA_GTFS.zip
+        python3 build_transfer_data.py MBTA_GTFS.zip
+
 For local testing, `python3 nextbus.py` runs a dev server on
 http://127.0.0.1:8000/nextbus/ (set `PORT` to change the port).
 
