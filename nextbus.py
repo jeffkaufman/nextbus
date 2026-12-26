@@ -122,6 +122,11 @@ EASTERN = zoneinfo.ZoneInfo("America/New_York")
 MAX_POSITION_AGE_SECONDS = 5 * 60
 QUEUE_CAP = 3
 
+# If no train in either direction has a fresh position within this many
+# stops of the terminus then the line probably isn't running, and the
+# tables, which are fitted on normal service, don't apply.
+NEARBY_STOPS = 10
+
 # Stop ordering effectively never changes, so cache it for much longer
 # than the default: the MBTA allows only 20 requests/minute without an
 # API key and this is an extra call on top of the predictions fetch.
@@ -131,6 +136,8 @@ STOP_ORDER_TTL_SECONDS = 60 * 60
 def service_period(now):
   # Must stay identical to period() in fit_terminus_tables.py.
   local = now.astimezone(EASTERN)
+  if local.hour == 0:
+    return "midnight"
   if local.hour < 5:
     return "late"
   if local.weekday() >= 5:
@@ -169,15 +176,14 @@ def terminus_vehicle_state(route, direction_id, target_index, order, parents,
   # What the vehicle feed says about trains that could plausibly turn
   # up next: whether one has left the terminus and not yet reached us,
   # whether it's about to arrive, and how many are parked at the
-  # terminus waiting to go.
+  # terminus waiting to go.  None if there's no sign of any trains
+  # running near the terminus.
   doc = mbta_get("/vehicles", {"filter[route]": route}, timeout=3)
   index = {stop_id: i for i, stop_id in enumerate(order)}
-  in_transit = incoming = False
+  in_transit = incoming = nearby = False
   queued = 0
   for vehicle in doc["data"]:
     attrs = vehicle["attributes"]
-    if attrs.get("direction_id") != direction_id:
-      continue
     stop_data = vehicle["relationships"].get("stop", {}).get("data")
     if not stop_data:
       continue
@@ -186,21 +192,27 @@ def terminus_vehicle_state(route, direction_id, target_index, order, parents,
       continue
     at = index[parent]
     status = attrs.get("current_status")
-    if at == 0 and status == "STOPPED_AT":
-      updated_at = attrs.get("updated_at")
-      if not updated_at:
-        continue
-      age = (now - datetime.datetime.fromisoformat(updated_at)).total_seconds()
-      if age <= MAX_POSITION_AGE_SECONDS:
-        queued += 1
-      continue
     # INCOMING_AT/IN_TRANSIT_TO mean it hasn't reached that stop yet,
     # so the last stop it actually passed is the one before.
     position = at if status == "STOPPED_AT" else at - 1
+    updated_at = attrs.get("updated_at")
+    fresh = updated_at and (
+        now - datetime.datetime.fromisoformat(updated_at)
+    ).total_seconds() <= MAX_POSITION_AGE_SECONDS
+    if fresh and position <= NEARBY_STOPS:
+      nearby = True
+    if attrs.get("direction_id") != direction_id:
+      continue
+    if at == 0 and status == "STOPPED_AT":
+      if fresh:
+        queued += 1
+      continue
     if 0 <= position < target_index:
       in_transit = True
       if status == "INCOMING_AT":
         incoming = True
+  if not nearby:
+    return None
   return int(in_transit), int(incoming), min(queued, QUEUE_CAP)
 
 
@@ -217,8 +229,11 @@ def terminus_estimate(route, direction_id, stop, now):
   target_index = order.index(stop)
   if target_index == 0:
     return None
-  in_transit, incoming, queued = terminus_vehicle_state(
+  state = terminus_vehicle_state(
       route, direction_id, target_index, order, parents, now)
+  if not state:
+    return None
+  in_transit, incoming, queued = state
   table = entry["table"]
   # Most specific bucket first, backing off to coarser ones rather
   # than reading a tail off a handful of samples.

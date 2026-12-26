@@ -599,3 +599,40 @@ publishes nothing for, instead of rendering no section at all:
 Not done: the "worth hustling?" probability display, and the Davis
 branch labels (still the highest-value remaining change, and
 independent of all of this).
+
+## Four months out of sample, and a refit (2026-12-25)
+
+The tables fitted on 2026-08-25 were scored against logs from Aug 27
+through Dec 24, 5am to midnight.  Displayed ranges missed 7.3% of the
+time, against the "about 1 time in 10" the page claims, but three
+things were wrong:
+
+- **Arrivals at Englewood Ave were undercounted by about a third.**
+  Trains laying over at Cleveland Circle often keep their direction 0
+  label until they leave, and the detector required two consecutive
+  sightings in the departing direction.  Waits looked too long, so the
+  page showed "2-34 minutes" and trains still beat the low end 10.8% of
+  the time.  `build_timeline()` now accepts the previous sighting in
+  either direction.  Its counts are within about 10% of independent
+  counts a few stops downstream.
+- **Closures looked like an ordinary empty terminus.**  There was no C
+  service Nov 7-15 and Englewood would still have shown a range.  Now
+  there's no estimate unless a train in either direction has a fresh
+  position within 10 stops of the terminus.  In backtesting that hid
+  99.5% of the closure and about 1% of normal daytime polls (11%
+  at Lechmere, mostly when the next train was over 20 minutes away).
+- **Midnight to 1am was bucketed with the hours when nothing runs**, so
+  its low end was far too late.  It now has its own bucket.
+
+The same method fitted on Aug 27 - Oct 12 and tested on Nov 1 - Dec 24
+took Englewood to a typical 0-11 minutes with 0.9% early, and took
+early arrivals just after midnight from 19.6% to 3.3% across all stops.
+
+The MBTA fix of Aug 20 only covers Ball Square and Lechmere.  With a
+train 2-6 minutes away the MBTA is still silent 96% of the time at
+South Street, 94% at Englewood Ave and 79% at Woodland, on weekdays as
+well as weekends.  The South Street figure above (1.7%) is wrong or no
+longer true.
+
+The logger was mostly down Oct 13-31, so `EXCLUDE` in
+`fit_terminus_tables.py` skips those days.

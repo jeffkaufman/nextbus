@@ -1,7 +1,7 @@
 # Fits the quantile lookup tables that nextbus.py ships, and emits
 # them as terminus_tables.py.
 #
-# Usage: python3 fit_terminus_tables.py [> terminus_tables.py]
+# Usage: python3 fit_terminus_tables.py [route ...] [> terminus_tables.py]
 #
 # For every route and direction it takes the first stop after the
 # terminus -- the place where the MBTA's terminus blind spot bites --
@@ -36,9 +36,22 @@ ROUTES = ["Green-B", "Green-C", "Green-D", "Green-E", "Mattapan",
 # fallback actually runs in.
 FIT_SINCE = "2026-08-17"
 
+# (first day, last day, route or None for all) to leave out of the fit.
+EXCLUDE = [
+    # The logger was mostly down, so arrivals are missing.
+    ("2026-10-13", "2026-10-31", None),
+    # No service on the C branch.
+    ("2026-11-07", "2026-11-15", "Green-C"),
+]
+
 # A stop only gets a table if the fallback would actually be used
 # there, i.e. the MBTA is frequently silent when a train is close.
 MIN_SILENT_FRACTION = 0.25
+
+# Stops to fit even when they're below that.  The MBTA now predicts
+# Lechmere well most days, but still goes quiet for most of some
+# weekends and disruptions, which an average over months hides.
+ALWAYS_FIT = {("Green-D", 0, "place-lech")}
 
 # Calibration tolerances, leave-one-day-out.  The low tail is the one
 # riders act on ("could I still make it?"), so it's held tighter.
@@ -47,6 +60,12 @@ MAX_HIGH_TAIL = 0.15
 
 
 EASTERN = zoneinfo.ZoneInfo("America/New_York")
+
+
+def excluded(route, day):
+  return day < FIT_SINCE or any(
+      first <= day <= last and only in (None, route)
+      for first, last, only in EXCLUDE)
 
 
 def period(when_utc):
@@ -60,6 +79,9 @@ def period(when_utc):
   # service puts Friday-evening trains in a weekend bucket.  nextbus.py
   # reproduces this function exactly.
   local = when_utc.astimezone(EASTERN)
+  if local.hour == 0:
+    # Service is winding down but still running, unlike the hours after.
+    return "midnight"
   if local.hour < 5:
     return "late"
   if local.weekday() >= 5:
@@ -156,12 +178,13 @@ def build(route, direction_id):
     if truth <= 0:
       continue
     day = t.date().isoformat()
-    if day < FIT_SINCE:
+    if excluded(route, day):
       continue
     row = {"day": day, "truth": truth, "live": live[t],
            "period": period(t)}
     row.update(vehicle_features(timeline[t], direction_id, target_index))
-    rows.append(row)
+    if row["nearby"]:
+      rows.append(row)
   if not rows:
     return None
 
@@ -175,7 +198,7 @@ def build(route, direction_id):
 
 def main():
   emit = {}
-  for route in ROUTES:
+  for route in sys.argv[1:] or ROUTES:
     for direction_id in (0, 1):
       try:
         info = build(route, direction_id)
@@ -188,7 +211,8 @@ def main():
               file=sys.stderr)
         continue
       name = "%s dir %d %s" % (route, direction_id, info["stop"])
-      if info["silent"] < MIN_SILENT_FRACTION:
+      if (info["silent"] < MIN_SILENT_FRACTION
+          and (route, direction_id, info["stop"]) not in ALWAYS_FIT):
         print("%-34s skip: silent only %.1f%% when a train is <=6min away"
               % (name, 100 * info["silent"]), file=sys.stderr)
         continue

@@ -53,6 +53,17 @@ MIN_BUCKET_SAMPLES = 25
 # the terminus queue.
 MAX_POSITION_AGE = 5 * 60
 
+# With no fresh position from either direction within this many stops of
+# the terminus, the line probably isn't running.  nextbus.py shows no
+# estimate then (NEARBY_STOPS there), so the fit skips those polls too.
+NEARBY_STOPS = 10
+
+# Limits on what counts as one train passing the target between two
+# consecutive sightings, and on how soon it could plausibly be back.
+MAX_SIGHTING_GAP = 15 * 60
+MAX_SIGHTING_JUMP = 8
+MIN_REPEAT_GAP = 15 * 60
+
 
 def parse_time(s):
   return datetime.datetime.fromisoformat(s)
@@ -123,7 +134,8 @@ def build_timeline(route, direction_id, order, target_index, parents,
   index = {sid: i for i, sid in enumerate(order)}
   timeline = {}
   arrivals = []
-  furthest = {}  # vehicle id -> furthest index reached on this run
+  last_seen = {}  # vehicle id -> (poll time, position)
+  last_arrival = {}  # vehicle id -> when it last reached the target
 
   for rec in load_records(route, "vehicles"):
     t = parse_time(rec["polled_at"])
@@ -144,21 +156,33 @@ def build_timeline(route, direction_id, order, target_index, parents,
       entries.append({"vid": v["id"], "pos": pos, "status": status, "age": age,
                       "at": i, "direction": v["attributes"].get("direction_id")})
 
-      if v["attributes"].get("direction_id") != direction_id:
+      # The previous sighting counts whichever direction it was in: a
+      # train laying over often keeps its inbound direction until the
+      # moment it leaves, and requiring a match missed a third of the
+      # trains at Englewood Ave.
+      previous = last_seen.get(v["id"])
+      last_seen[v["id"]] = (t, pos)
+      if (previous is None
+          or v["attributes"].get("direction_id") != direction_id):
         continue
-      previous = furthest.get(v["id"])
-      if previous is None or pos < previous - 2:
-        furthest[v["id"]] = pos  # new run: train turned around or reappeared
-        continue
-      if previous < target_index <= pos:
+      previous_t, previous_pos = previous
+      if (previous_pos < target_index <= pos
+          and pos <= target_index + MAX_SIGHTING_JUMP
+          and (t - previous_t).total_seconds() <= MAX_SIGHTING_GAP):
         # The poll time overstates when the train actually got here:
         # the position we just read was reported at updated_at, which
         # is typically ~25s earlier and occasionally minutes.  Timing
         # arrivals by the poll biases every wait estimate late, which
         # for a "should I hustle?" answer is the dangerous direction.
-        arrivals.append(t - datetime.timedelta(seconds=age)
-                        if precise_arrivals else t)
-      furthest[v["id"]] = max(previous, pos)
+        arrived = t
+        if precise_arrivals:
+          arrived = max(previous_t,
+                        t - datetime.timedelta(seconds=max(0, age)))
+        prior = last_arrival.get(v["id"])
+        if (prior is None
+            or (arrived - prior).total_seconds() >= MIN_REPEAT_GAP):
+          last_arrival[v["id"]] = arrived
+          arrivals.append(arrived)
     timeline[t] = entries
 
   arrivals.sort()
@@ -207,8 +231,9 @@ def live_predictions(route, direction_id, target_stop):
       when = attrs.get("arrival_time") or attrs.get("departure_time")
       if not when:
         continue
-      wait = (parse_time(when) - t).total_seconds()
-      if wait >= 0 and (best is None or wait < best):
+      # Overdue predictions still count: the site shows them as "Due".
+      wait = max(0, (parse_time(when) - t).total_seconds())
+      if best is None or wait < best:
         best = wait
     out[t] = best
   return out
@@ -230,6 +255,8 @@ def vehicle_features(entries, direction_id, target_index):
       "in_transit": 1 if in_transit else 0,
       "incoming": 1 if any(e["status"] == "INCOMING_AT" for e in in_transit) else 0,
       "queued": min(queued, QUEUE_CAP),
+      "nearby": any(e["age"] <= MAX_POSITION_AGE and e["pos"] <= NEARBY_STOPS
+                    for e in entries),
   }
 
 
