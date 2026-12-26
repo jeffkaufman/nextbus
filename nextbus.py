@@ -100,11 +100,13 @@ def route_display_title(route_attrs, route_id):
 
 # --- Estimates where the MBTA publishes no predictions ---------------
 #
-# The MBTA doesn't publish predictions for dispatcher-ADDED trips, so
-# at the first stop after some Green Line termini a train can be four
-# minutes out with nothing shown at all.  Since 2026-08-20 scheduled
-# trips are predicted normally, which leaves this biting mainly on
-# weekends and during disruptions, when most trips are ADDED.
+# At the first stop after some Green Line termini a train can be four
+# minutes out with no MBTA prediction at all.  On the western branches
+# (South Street, Englewood Ave, Woodland) that's true of nearly every
+# train, scheduled or dispatcher-ADDED.  At Ball Square, and partly at
+# Lechmere, scheduled trips have been predicted since 2026-08-20 and
+# it's mainly ADDED ones that are missing, so there it bites mostly on
+# weekends and during disruptions.
 #
 # Where that happens we fall back to what the vehicle feed shows --
 # whether a train has already left the terminus, and how many are
@@ -266,7 +268,8 @@ def waiting_at_terminus(route, direction_id, stop, vehicle, cache):
   # None if it has left (or if this stop isn't just past a terminus).
   #
   # Since 2026-08-20 the MBTA predicts trains that haven't departed
-  # yet, which is a big improvement on the old silence, but a train
+  # yet at some stops (mainly Ball Square and Lechmere), which is a
+  # big improvement on the old silence, but a train
   # being held at the terminus keeps a pinned "1 minute" for as long
   # as it sits there -- observed once for 33 minutes straight at Ball
   # Square.  "1 minute" means something quite different depending on

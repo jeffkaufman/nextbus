@@ -496,7 +496,7 @@ and a calibration score. The parts that actually took work were the
 both invisible unless you score calibration per-slice rather than
 overall.
 
-## The MBTA largely fixed this on 2026-08-20
+## The MBTA largely fixed this at Ball Square on 2026-08-20
 
 Spotted by noticing live inbound predictions at Ball Square that
 weren't there two weeks earlier. It's real, it's a step change, and it
@@ -529,36 +529,51 @@ is genuinely 2-6 minutes away and the MBTA says nothing:
 
 ### What's left
 
-The terminus blind spot was never really about the terminus -- it's an
-**ADDED-trip** property, and now that's all that's left of it. The
-MBTA still publishes nothing for dispatcher-added trips, which are:
+(Corrected 2026-12-26: this section used to say that the blind spot was
+an ADDED-trip property everywhere. That's only true at Ball Square, and
+partly at Lechmere.)
 
-- ~5-10% of weekday Green Line service (so weekdays are now fine),
+At Ball Square, what's left of the blind spot is **ADDED** trips. In
+the August data those were:
+
+- ~5-10% of weekday Green Line service,
 - **66-100% of weekend service** (Aug 22 66% ADDED / 65% silent, Aug
   23 100% / 96%),
 - 100% during shutdowns.
 
-The daily correlation is almost 1:1 from Aug 21 on -- silent@2-6min
-tracks that day's ADDED fraction to within a few points.
+The daily correlation at Ball Square is almost 1:1 from Aug 21 on --
+silent@2-6min tracks that day's ADDED fraction to within a few points.
+
+The western branches are different: scheduled trips there are just as
+unpredicted as ADDED ones. Share of trains that had a prediction 2-6
+minutes before arriving, Aug 27 - Dec 25 (excluding Oct 13-31):
+
+| stop | scheduled | ADDED |
+|---|---|---|
+| Ball Square (E) | 94% | 1% |
+| Lechmere (D) | 96% | 69% |
+| Woodland (D) | 15% | 19% |
+| South Street (B) | 1% | 2% |
+| Englewood Ave (C) | 0% | 0% |
+
+Going inbound from Boston College, Cleveland Circle and Riverside,
+predictions pass 90% only at the 4th, 5th and 3rd stops respectively.
 
 ### Consequences
 
-- **The fallback estimator is still worth having, but it's now a
-  weekend-and-disruption feature, not an everyday one.** It self-gates
-  correctly: it only fires when there are no predictions, which is now
-  precisely the ADDED case.
+- **The fallback estimator is still worth having.** At Ball Square and
+  Lechmere it's now mostly a weekend-and-disruption feature; at South
+  Street, Englewood Ave and Woodland it's needed every day. It
+  self-gates correctly: it only fires when there are no predictions.
 - **The quantile tables remain valid.** They map vehicle state to a
   wait distribution, which is a physical property of how the service
   runs; it doesn't depend on whether the MBTA publishes predictions.
-  The time-of-day term already carries weekend buckets, which is the
-  regime that now matters most.
+  The time-of-day term already carries weekend buckets.
 - **Re-check before doing more estimator work.** If the MBTA extends
-  the fix to ADDED trips, this whole line of work becomes unnecessary.
+  the fix to ADDED trips and to the western branches, this whole line
+  of work becomes unnecessary.
   `check_gap_trend.py` and `check_added_vs_silence.py` answer that in
   one run each.
-- Keep the logger running through at least one more weekend; weekend
-  ADDED service is now the only regime that matters and it's the one
-  we have the least clean data for.
 
 
 ## What's implemented
